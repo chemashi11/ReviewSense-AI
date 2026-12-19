@@ -1,0 +1,15 @@
+[theme]
+base = "light"
+primaryColor = "#127C71"
+backgroundColor = "#F3F6F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#172B3F"
+borderColor = "#D9E2EA"
+dataframeHeaderBackgroundColor = "#EAF1F5"
+dataframeHeaderTextColor = "#172B3F"
+codeBackgroundColor = "#EDF2F5"
+font = "sans serif"
+
+[server]
+maxUploadSize = 500
+maxMessageSize = 500
