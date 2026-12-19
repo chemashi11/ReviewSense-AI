@@ -1,10 +1,28 @@
-"""Streamlit interface for single-review sentiment analysis."""
+"""ReviewSense AI Streamlit entry point and prediction services."""
 
 from pathlib import Path
+import importlib
 
 import joblib
+import pandas as pd
 import streamlit as st
 
+import src.dashboard_ui as dashboard_ui
+
+# Streamlit reruns apps in a long-lived process. Refresh the dashboard module
+# if a previously loaded copy is missing a page added on disk.
+_REQUIRED_DASHBOARD_EXPORTS = (
+    "apply_styles",
+    "render_batch_analysis",
+    "render_home",
+    "render_review_history",
+    "render_sidebar",
+    "render_single_review",
+    "render_topbar",
+)
+if any(not callable(getattr(dashboard_ui, name, None)) for name in _REQUIRED_DASHBOARD_EXPORTS):
+    dashboard_ui = importlib.reload(dashboard_ui)
+from src.file_extraction import extract_uploaded_files
 from src.preprocess import clean_review
 
 
@@ -23,72 +41,162 @@ def load_artifacts():
     return joblib.load(MODEL_PATH), joblib.load(VECTORIZER_PATH)
 
 
+def predict_cleaned_reviews(cleaned_reviews, model, vectorizer):
+    """Run shared inference on reviews already cleaned by clean_review()."""
+    if not cleaned_reviews:
+        return []
+
+    features = vectorizer.transform(cleaned_reviews)
+    predictions = model.predict(features)
+    probabilities = None
+    class_positions = {}
+    if callable(getattr(model, "predict_proba", None)):
+        probabilities = model.predict_proba(features)
+        classes = [str(label).strip().lower() for label in model.classes_]
+        class_positions = {label: index for index, label in enumerate(classes)}
+
+    prediction_results = []
+    for index, prediction in enumerate(predictions):
+        result = {
+            "sentiment": str(prediction).strip().lower(),
+            "confidence": None,
+            "positive_probability": None,
+            "negative_probability": None,
+        }
+        if probabilities is not None:
+            probability_row = probabilities[index]
+            result["confidence"] = float(max(probability_row))
+            for label in ("positive", "negative"):
+                if label in class_positions:
+                    result[f"{label}_probability"] = float(
+                        probability_row[class_positions[label]]
+                    )
+        prediction_results.append(result)
+    return prediction_results
+
+
+def predict_single_review(review_text: str, model, vectorizer) -> dict:
+    """Clean and predict one review with the existing training cleaner."""
+    if not review_text.strip():
+        raise ValueError("Add review text to run an analysis.")
+    cleaned_review, _ = clean_review(review_text)
+    if not cleaned_review:
+        raise ValueError("No review text remains after cleaning. Please enter a readable review.")
+    return predict_cleaned_reviews([cleaned_review], model, vectorizer)[0]
+
+
+@st.cache_data(show_spinner="Analyzing uploaded reviews…")
+def analyze_review_records(records: list[dict]) -> tuple[pd.DataFrame, int, int]:
+    """Predict extracted review records while retaining optional dates and source names."""
+    if not records:
+        raise ValueError("No review rows were found in the selected files.")
+
+    model, vectorizer = load_artifacts()
+    results = []
+    cleaned_reviews = []
+    prediction_indices = []
+
+    for record in records:
+        original_review = record.get("review")
+        date_value = record.get("date")
+        parsed_date = (
+            pd.to_datetime(date_value, errors="coerce", utc=True)
+            if date_value is not None and not pd.isna(date_value)
+            else pd.NaT
+        )
+        source_value = record.get("source")
+        source_name = (
+            "Uploaded file"
+            if source_value is None or pd.isna(source_value)
+            else str(source_value)
+        )
+        row = {
+            "Original review": original_review,
+            "Predicted sentiment": None,
+            "Prediction confidence": None,
+            "Positive probability": None,
+            "Negative probability": None,
+            "Status": "Skipped: missing or blank review",
+            "Date": parsed_date,
+            "Source": source_name,
+        }
+        if original_review is None or pd.isna(original_review) or not str(original_review).strip():
+            results.append(row)
+            continue
+
+        cleaned_review, _ = clean_review(str(original_review))
+        if not cleaned_review:
+            row["Status"] = "Unable to predict: review is empty after cleaning"
+            results.append(row)
+            continue
+
+        row["Status"] = "Analyzed"
+        results.append(row)
+        prediction_indices.append(len(results) - 1)
+        cleaned_reviews.append(cleaned_review)
+
+    predictions = predict_cleaned_reviews(cleaned_reviews, model, vectorizer)
+    for result_index, prediction in zip(prediction_indices, predictions):
+        row = results[result_index]
+        row["Predicted sentiment"] = prediction["sentiment"].title()
+        row["Prediction confidence"] = prediction["confidence"]
+        row["Positive probability"] = prediction["positive_probability"]
+        row["Negative probability"] = prediction["negative_probability"]
+        if prediction["confidence"] is None:
+            row["Status"] = "Analyzed; confidence unavailable"
+
+    result_frame = pd.DataFrame(results)
+    successful_count = sum(row["Predicted sentiment"] is not None for row in results)
+    skipped_count = len(results) - successful_count
+    return result_frame, successful_count, skipped_count
+
+
+def analyze_csv(file_content: bytes, review_column: str | None = None) -> tuple[pd.DataFrame, int, int]:
+    """Use the shared CSV extractor, optional review-column choice, and inference path."""
+    options = {"CSV upload.csv": review_column} if review_column else None
+    extraction = extract_uploaded_files(
+        [("CSV upload.csv", file_content)],
+        csv_review_columns=options,
+    )
+    if extraction.errors:
+        raise ValueError(" ".join(extraction.errors))
+    if not extraction.reviews:
+        raise ValueError("The CSV did not contain readable review rows.")
+    return analyze_review_records(extraction.reviews)
+
 st.set_page_config(
-    page_title="ReviewSense AI | Review Insight Analyzer",
-    page_icon="💬",
-    layout="centered",
+    page_title="ReviewSense AI | Review History",
+    page_icon="R",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-st.title("ReviewSense AI")
-st.subheader("Review Insight Analyzer")
-st.write("Analyze customer reviews and understand sentiment using machine learning.")
+dashboard_ui.apply_styles()
 
 try:
     model, vectorizer = load_artifacts()
 except FileNotFoundError as error:
-    st.error(str(error))
+    st.error("Review analysis is not ready. The required analysis files are missing.")
     st.stop()
 except (OSError, ValueError, EOFError) as error:
-    st.error(f"Could not load the saved model or TF-IDF vectorizer: {error}")
+    st.error("Review analysis could not be started. Please check the saved analysis files.")
     st.stop()
 
-st.divider()
-st.header("Analyze a review")
-review = st.text_area(
-    "Customer review",
-    placeholder="Paste a customer review here…",
-    height=180,
-    help="The review is cleaned using the same preprocessing used during model training.",
-)
+active_page = dashboard_ui.render_sidebar()
+page_titles = {
+    "home": "Home",
+    "analyze": "Analyze Review",
+    "history": "Review History",
+}
+dashboard_ui.render_topbar(page_titles[active_page])
 
-if st.button("Analyze Review", type="primary", use_container_width=True):
-    if not review.strip():
-        st.warning("Enter a review before selecting Analyze Review.")
-    else:
-        cleaned_review, _ = clean_review(review)
-        if not cleaned_review:
-            st.warning("No review text remains after cleaning. Please enter a readable review.")
-        else:
-            try:
-                features = vectorizer.transform([cleaned_review])
-                prediction = str(model.predict(features)[0]).strip().lower()
-                probabilities = None
-                if callable(getattr(model, "predict_proba", None)):
-                    probabilities = model.predict_proba(features)[0]
-            except (ValueError, AttributeError) as error:
-                st.error(f"Could not analyze this review: {error}")
-                st.stop()
-
-            if prediction == "positive":
-                st.success("### ✅ Positive sentiment")
-            elif prediction == "negative":
-                st.error("### ⚠️ Negative sentiment")
-            else:
-                st.info(f"### Predicted sentiment: {prediction.title()}")
-
-            if probabilities is not None:
-                classes = [str(label).strip().lower() for label in model.classes_]
-                probability_by_class = dict(zip(classes, probabilities))
-                confidence = float(max(probabilities))
-                st.metric("Prediction confidence", f"{confidence:.1%}")
-
-                if "positive" in probability_by_class and "negative" in probability_by_class:
-                    positive_probability = float(probability_by_class["positive"])
-                    negative_probability = float(probability_by_class["negative"])
-                    positive_col, negative_col = st.columns(2)
-                    positive_col.metric("Positive probability", f"{positive_probability:.1%}")
-                    negative_col.metric("Negative probability", f"{negative_probability:.1%}")
-                else:
-                    st.caption("Class probabilities are available, but the saved model uses unexpected class labels.")
-            else:
-                st.caption("Confidence scores are unavailable for this saved model.")
+if active_page == "home":
+    dashboard_ui.render_home()
+elif active_page == "analyze":
+    dashboard_ui.render_single_review(
+        lambda review: predict_single_review(review, model, vectorizer),
+        extract_uploaded_files,
+    )
+    dashboard_ui.render_batch_analysis(analyze_review_records, extract_uploaded_files)
+elif active_page == "history":
+    dashboard_ui.render_review_history()
